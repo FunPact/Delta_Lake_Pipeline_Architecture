@@ -1,0 +1,120 @@
+# Installing the Kaggle Dependencies
+!pip install kaggle
+
+# Configuring Kaggle Credentials
+import os
+
+os.environ["KAGGLE_USERNAME"] = "YOUR USERNAME"
+os.environ["KAGGLE_KEY"] = "YOUR API KEY"
+
+print("Kaggle credentials configured!")
+
+# Creating Database Schema
+spark.sql("""
+CREATE SCHEMA IF NOT EXISTS workspace.ecommerce
+""")
+
+# Creating Volume for Data Storage
+spark.sql("""
+CREATE VOLUME IF NOT EXISTS workspace.ecommerce.ecommerce_data
+""")
+
+# Downloading the Dataset from Kaggle
+%sh
+cd /Volumes/workspace/ecommerce/ecommerce_data
+kaggle datasets download -d mkechinov/ecommerce-behavior-data-from-multi-category-store
+
+# Extracting the Downloaded Dataset
+%sh
+cd /Volumes/workspace/ecommerce/ecommerce_data
+unzip -o ecommerce-behavior-data-from-multi-category-store.zip
+ls -lh
+
+# Removing the ZIPs 
+**(Keeping the CSVs)**
+%sh
+cd /Volumes/workspace/ecommerce/ecommerce_data
+rm -f ecommerce-behavior-data-from-multi-category-store.zip
+ls -lh
+
+# Restarting the Python Environment
+%restart_python
+
+# Loading the November 2019 Data
+df_n = (
+    spark.read
+    .option("header", "true")
+    .option("inferSchema", "true")
+    .csv("/Volumes/workspace/ecommerce/ecommerce_data/2019-Nov.csv")
+)
+
+df_n.head()
+
+# Loading the October 2019 Data
+df_o = (
+    spark.read
+    .option("header", "true")
+    .option("inferSchema", "true")
+    .csv("/Volumes/workspace/ecommerce/ecommerce_data/2019-Oct.csv")
+)
+
+df_o.head()
+
+### Converting to Delta
+events_n.write.format("delta").mode("overwrite").save("/Volumes/workspace/ecommerce/ecommerce_data/events_delta")
+
+
+# Day-5 with IDC Databricks AI Challenge
+
+## MERGING for Incremental Updates
+from delta.tables import DeltaTable
+
+deltaTable = DeltaTable.forPath(spark, "/Volumes/workspace/ecommerce/ecommerce_data/events_delta")
+updates = spark.read.csv("/Volumes/workspace/ecommerce/ecommerce_data/2019-Oct.csv", header=True, inferSchema=True)
+
+deltaTable.alias("t").merge(
+    updates.alias("s"),
+    "t.user_session = s.user_session AND t.event_time = s.event_time"
+).whenMatchedUpdateAll() \
+ .whenNotMatchedInsertAll() \
+ .execute()
+
+## Time Travel
+v0 = spark.read.format("delta").option("versionAsOf", 0).load("/delta/events")
+yesterday = spark.read.format("delta") \
+    .option("timestampAsOf", "2024-01-01").load("/delta/events")
+
+## Optimize
+spark.sql("OPTIMIZE events_table ZORDER BY (event_type, user_id)")
+spark.sql("VACUUM events_table RETAIN 168 HOURS")
+
+
+# Day-6 with IDC Databricks AI Challenge
+
+## BRONZE: Raw Ingestion
+import pyspark.sql.functions as F
+raw = spark.read.csv("/Volumes/workspace/ecommerce/ecommerce_data/2019-Oct.csv", header=True, inferSchema=True)
+raw.withColumn("ingestion_ts", F.current_timestamp()) \
+   .write.format("delta").mode("overwrite").save("/Volumes/workspace/ecommerce/ecommerce_data/bronze_events")
+
+## SILVER: Cleaned Data
+bronze = spark.read.format("delta").load("/Volumes/workspace/ecommerce/ecommerce_data/bronze_events")
+silver = bronze.filter(F.col("price") > 0) \
+    .filter(F.col("price") < 10000) \
+    .dropDuplicates(["user_session", "event_time"]) \
+    .withColumn("event_date", F.to_date("event_time")) \
+    .withColumn("price_tier",
+        F.when(F.col("price") < 10, "budget")
+         .when(F.col("price") < 50, "mid")
+         .otherwise("premium"))
+
+## GOLD: Aggregates
+silver = spark.read.format("delta").load("/Volumes/workspace/ecommerce/ecommerce_data/silver_events")
+product_perf = silver.groupBy("product_id") \
+    .agg(
+        F.countDistinct(F.when(F.col("event_type")=="view", "user_id")).alias("views"),
+        F.countDistinct(F.when(F.col("event_type")=="purchase", "user_id")).alias("purchases"),
+        F.sum(F.when(F.col("event_type")=="purchase", F.col("price").cast("double"))).alias("revenue")
+    ).withColumn("conversion_rate", F.try_divide(F.col("purchases"), F.col("views"))*100)
+product_perf.write.format("delta").mode("overwrite").save("/Volumes/workspace/ecommerce/ecommerce_data/gold_products")
+silver.write.format("delta").mode("overwrite").save("/Volumes/workspace/ecommerce/ecommerce_data/silver_events")
